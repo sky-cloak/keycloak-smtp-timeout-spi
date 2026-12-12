@@ -1,0 +1,372 @@
+package io.skycloak.keycloak.smtptimeout;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.Testcontainers;
+import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.Network;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
+import org.testcontainers.utility.MountableFile;
+
+/**
+ * Runs Keycloak against Postgres with the provider JAR and sends realm mail through it.
+ *
+ * <p>A login with a wrong password raises a LOGIN_ERROR event, and the realm's email event
+ * listener sends mail for it while the request's transaction is open. Pointing the realm's SMTP
+ * at a host that accepts the connection and never answers reproduces a mail server that hangs.
+ */
+class SmtpTimeoutIT {
+
+    private static final String KEYCLOAK_IMAGE = "quay.io/keycloak/keycloak:" + System.getProperty("keycloak.image.version", "26.1.4");
+    private static final String PROVIDER_JAR = System.getProperty("provider.jar", "target/keycloak-smtp-timeout-spi.jar");
+    private static final String REALM = "mailtest";
+    private static final String CLIENT = "probe";
+    private static final String USER = "alice";
+    private static final String USER_EMAIL = "alice@example.org";
+    private static final String FROM = "noreply@example.org";
+
+    /** Cap of 5 seconds plus room for the request itself and for the polling interval. */
+    private static final long CAPPED_LIMIT_MILLIS = 8_000;
+    /** Keycloak's own sender waits 10 seconds for a reply, so anything near that shows the guard is off. */
+    private static final long UNGUARDED_FLOOR_MILLIS = 9_000;
+
+    private final ObjectMapper json = new ObjectMapper();
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    private Network network;
+    private PostgreSQLContainer<?> postgres;
+    private GenericContainer<?> keycloak;
+    private BlackHole blackHole;
+
+    @BeforeEach
+    void startNetwork() {
+        network = Network.newNetwork();
+    }
+
+    @AfterEach
+    void stopAll() throws IOException {
+        if (keycloak != null) {
+            keycloak.stop();
+        }
+        if (postgres != null) {
+            postgres.stop();
+        }
+        if (blackHole != null) {
+            blackHole.close();
+        }
+        network.close();
+    }
+
+    @Test
+    void healthyMailServerReceivesTheMailWithTheRealmsSettings() throws Exception {
+        try (GenericContainer<?> mail = mailServer()) {
+            mail.start();
+            startKeycloak(true);
+            createRealm(Map.of(
+                    "host", "mail",
+                    "port", "1025",
+                    "from", FROM,
+                    "fromDisplayName", "Example Sender",
+                    "auth", "true",
+                    "user", "mailer",
+                    "password", "mailer-pass",
+                    "ssl", "false",
+                    "starttls", "false"));
+
+            long took = failedLogin();
+
+            assertTrue(took < CAPPED_LIMIT_MILLIS, "login took " + took + " ms");
+            JsonNode message = awaitMessage(mail);
+            assertEquals(FROM, message.at("/From/Address").asText());
+            assertEquals("Example Sender", message.at("/From/Name").asText());
+            assertEquals(USER_EMAIL, message.at("/To/0/Address").asText());
+        }
+    }
+
+    @Test
+    void blackHoledSmtpHostReleasesTheRequestAndTheDatabaseConnectionWithinTheCap() throws Exception {
+        blackHole = new BlackHole();
+        startKeycloak(true);
+        createRealm(blackHoleSmtp(Map.of()));
+
+        Probe probe = observeFailedLogin();
+
+        assertTrue(blackHole.connections.get() > 0, "Keycloak never reached the black-holed host");
+        assertTrue(probe.requestMillis < CAPPED_LIMIT_MILLIS, "login took " + probe.requestMillis + " ms");
+        assertTrue(probe.longestIdleInTransactionMillis < CAPPED_LIMIT_MILLIS,
+                "a connection stayed idle in transaction for " + probe.longestIdleInTransactionMillis + " ms");
+    }
+
+    @Test
+    void realmTimeoutShorterThanTheCapIsKept() throws Exception {
+        blackHole = new BlackHole();
+        startKeycloak(true);
+        createRealm(blackHoleSmtp(Map.of("connectionTimeout", "1000", "timeout", "2000", "writeTimeout", "1000")));
+
+        Probe probe = observeFailedLogin();
+
+        assertTrue(blackHole.connections.get() > 0, "Keycloak never reached the black-holed host");
+        assertTrue(probe.requestMillis < 4_500, "login took " + probe.requestMillis + " ms");
+    }
+
+    @Test
+    void realmTimeoutLongerThanTheCapIsLowered() throws Exception {
+        blackHole = new BlackHole();
+        startKeycloak(true);
+        createRealm(blackHoleSmtp(Map.of("connectionTimeout", "60000", "timeout", "60000", "writeTimeout", "60000")));
+
+        Probe probe = observeFailedLogin();
+
+        assertTrue(probe.requestMillis < CAPPED_LIMIT_MILLIS, "login took " + probe.requestMillis + " ms");
+    }
+
+    /** The same scenario without the provider, so the tests above cannot pass by chance. */
+    @Test
+    void withoutTheProviderTheBlackHoledHostHoldsTheConnectionWellPastTheCap() throws Exception {
+        blackHole = new BlackHole();
+        startKeycloak(false);
+        createRealm(blackHoleSmtp(Map.of()));
+
+        Probe probe = observeFailedLogin();
+
+        assertTrue(blackHole.connections.get() > 0, "Keycloak never reached the black-holed host");
+        assertTrue(probe.requestMillis >= UNGUARDED_FLOOR_MILLIS, "login took only " + probe.requestMillis + " ms");
+        assertTrue(probe.longestIdleInTransactionMillis >= UNGUARDED_FLOOR_MILLIS,
+                "longest idle in transaction was only " + probe.longestIdleInTransactionMillis + " ms");
+    }
+
+    // ---- environment ------------------------------------------------------------------------
+
+    private GenericContainer<?> mailServer() {
+        return new GenericContainer<>("axllent/mailpit:v1.21")
+                .withNetwork(network)
+                .withNetworkAliases("mail")
+                .withEnv("MP_SMTP_AUTH_ACCEPT_ANY", "1")
+                .withEnv("MP_SMTP_AUTH_ALLOW_INSECURE", "1")
+                .withExposedPorts(1025, 8025)
+                .waitingFor(Wait.forHttp("/api/v1/info").forPort(8025));
+    }
+
+    private void startKeycloak(boolean withProvider) {
+        postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+                .withNetwork(network)
+                .withNetworkAliases("db")
+                .withDatabaseName("keycloak")
+                .withUsername("keycloak")
+                .withPassword("keycloak");
+        postgres.start();
+
+        keycloak = new GenericContainer<>(KEYCLOAK_IMAGE)
+                .withNetwork(network)
+                .withEnv("KC_DB", "postgres")
+                .withEnv("KC_DB_URL", "jdbc:postgresql://db:5432/keycloak")
+                .withEnv("KC_DB_USERNAME", "keycloak")
+                .withEnv("KC_DB_PASSWORD", "keycloak")
+                .withEnv("KC_BOOTSTRAP_ADMIN_USERNAME", "admin")
+                .withEnv("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
+                .withEnv("KEYCLOAK_ADMIN", "admin")
+                .withEnv("KEYCLOAK_ADMIN_PASSWORD", "admin")
+                .withExposedPorts(8080)
+                .withCommand("start-dev")
+                .waitingFor(Wait.forHttp("/realms/master").forPort(8080).withStartupTimeout(Duration.ofMinutes(4)));
+        if (withProvider) {
+            keycloak.withCopyFileToContainer(
+                    MountableFile.forHostPath(Path.of(PROVIDER_JAR).toAbsolutePath()),
+                    "/opt/keycloak/providers/keycloak-smtp-timeout-spi.jar");
+        }
+        keycloak.start();
+    }
+
+    private Map<String, String> blackHoleSmtp(Map<String, String> extra) {
+        java.util.Map<String, String> smtp = new java.util.HashMap<>(Map.of(
+                "host", "host.testcontainers.internal",
+                "port", Integer.toString(blackHole.port()),
+                "from", FROM,
+                "auth", "false",
+                "ssl", "false",
+                "starttls", "false"));
+        smtp.putAll(extra);
+        return smtp;
+    }
+
+    // ---- Keycloak admin and login -----------------------------------------------------------
+
+    private String base() {
+        return "http://" + keycloak.getHost() + ":" + keycloak.getMappedPort(8080);
+    }
+
+    private String adminToken() throws Exception {
+        String form = "grant_type=password&client_id=admin-cli&username=admin&password=admin";
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(base() + "/realms/master/protocol/openid-connect/token"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), response.body());
+        return json.readTree(response.body()).get("access_token").asText();
+    }
+
+    private void createRealm(Map<String, String> smtp) throws Exception {
+        Map<String, Object> realm = Map.of(
+                "realm", REALM,
+                "enabled", true,
+                "eventsEnabled", true,
+                "eventsListeners", List.of("jboss-logging", "email"),
+                "smtpServer", smtp,
+                "clients", List.of(Map.of(
+                        "clientId", CLIENT,
+                        "publicClient", true,
+                        "directAccessGrantsEnabled", true)),
+                "users", List.of(Map.of(
+                        "username", USER,
+                        "email", USER_EMAIL,
+                        "firstName", "Alice",
+                        "lastName", "Example",
+                        "enabled", true,
+                        "emailVerified", true,
+                        "credentials", List.of(Map.of("type", "password", "value", "correct-password", "temporary", false)))));
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(base() + "/admin/realms"))
+                .header("Authorization", "Bearer " + adminToken())
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(realm))).build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(201, response.statusCode(), response.body());
+    }
+
+    /** A password grant with a wrong password: 401 for the caller, LOGIN_ERROR for the event listeners. */
+    private long failedLogin() throws Exception {
+        String form = "grant_type=password&client_id=" + CLIENT + "&username=" + USER
+                + "&password=" + URLEncoder.encode("wrong-password", StandardCharsets.UTF_8);
+        long start = System.nanoTime();
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(base() + "/realms/" + REALM + "/protocol/openid-connect/token"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .timeout(Duration.ofSeconds(60))
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build(), HttpResponse.BodyHandlers.ofString());
+        long took = (System.nanoTime() - start) / 1_000_000;
+        assertEquals(401, response.statusCode(), response.body());
+        return took;
+    }
+
+    private JsonNode awaitMessage(GenericContainer<?> mail) throws Exception {
+        String url = "http://" + mail.getHost() + ":" + mail.getMappedPort(8025) + "/api/v1/messages";
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < deadline) {
+            JsonNode body = json.readTree(http.send(HttpRequest.newBuilder(URI.create(url)).build(),
+                    HttpResponse.BodyHandlers.ofString()).body());
+            if (body.path("messages").size() > 0) {
+                return body.path("messages").get(0);
+            }
+            Thread.sleep(250);
+        }
+        throw new AssertionError("no mail reached the mail server");
+    }
+
+    // ---- observing the database -------------------------------------------------------------
+
+    private record Probe(long requestMillis, long longestIdleInTransactionMillis) {
+    }
+
+    /** Runs the failed login while polling Postgres for the longest "idle in transaction" connection. */
+    private Probe observeFailedLogin() throws Exception {
+        AtomicLong longestIdle = new AtomicLong();
+        AtomicBoolean running = new AtomicBoolean(true);
+        Thread poller = new Thread(() -> {
+            try (Connection connection = DriverManager.getConnection(postgres.getJdbcUrl(), "keycloak", "keycloak");
+                 Statement statement = connection.createStatement()) {
+                while (running.get()) {
+                    try (ResultSet rs = statement.executeQuery(
+                            "select coalesce(max(extract(epoch from (now() - state_change)) * 1000), 0)::bigint "
+                                    + "from pg_stat_activity where datname = 'keycloak' "
+                                    + "and state = 'idle in transaction' and pid <> pg_backend_pid()")) {
+                        rs.next();
+                        longestIdle.accumulateAndGet(rs.getLong(1), Math::max);
+                    }
+                    Thread.sleep(200);
+                }
+            } catch (Exception e) {
+                if (running.get()) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        });
+        poller.setDaemon(true);
+        poller.start();
+        try {
+            long took = failedLogin();
+            // One more look after the response, in case the connection is released late.
+            Thread.sleep(500);
+            return new Probe(took, longestIdle.get());
+        } finally {
+            running.set(false);
+            poller.join(2_000);
+        }
+    }
+
+    // ---- a host that accepts TCP and never answers ------------------------------------------
+
+    private static final class BlackHole implements AutoCloseable {
+        private final ServerSocket server;
+        private final List<Socket> held = new ArrayList<>();
+        final java.util.concurrent.atomic.AtomicInteger connections = new java.util.concurrent.atomic.AtomicInteger();
+
+        BlackHole() throws IOException {
+            server = new ServerSocket(0, 50, InetAddress.getByName("0.0.0.0"));
+            Thread acceptor = new Thread(() -> {
+                try {
+                    while (!server.isClosed()) {
+                        Socket socket = server.accept();
+                        synchronized (held) {
+                            held.add(socket);
+                        }
+                        connections.incrementAndGet();
+                    }
+                } catch (IOException ignored) {
+                    // closed
+                }
+            });
+            acceptor.setDaemon(true);
+            acceptor.start();
+            // Must be exposed before the Keycloak container starts so it can resolve host.testcontainers.internal.
+            Testcontainers.exposeHostPorts(port());
+        }
+
+        int port() {
+            return server.getLocalPort();
+        }
+
+        @Override
+        public void close() throws IOException {
+            server.close();
+            synchronized (held) {
+                for (Socket socket : held) {
+                    socket.close();
+                }
+            }
+        }
+    }
+}

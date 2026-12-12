@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests (Keycloak ${{ matrix.keycloak }})
+    runs-on: skycloak
+    strategy:
+      fail-fast: false
+      matrix:
+        keycloak: ["25.0.6", "26.1.4"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      - name: Unit tests
+        run: mvn -B -Dkeycloak.version=${{ matrix.keycloak }} test
+
+  integration:
+    name: SmtpTimeoutIT (Keycloak ${{ matrix.keycloak }})
+    runs-on: skycloak
+    strategy:
+      fail-fast: false
+      matrix:
+        keycloak: ["25.0.6", "26.1.4"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+
+      # Starts Keycloak, Postgres and a mail server with Docker, then runs the
+      # healthy mail, black-holed host and no-provider cases.
+      - name: Build the JAR and run SmtpTimeoutIT
+        run: >
+          mvn -B
+          -Dkeycloak.version=${{ matrix.keycloak }}
+          -Dkeycloak.image.version=${{ matrix.keycloak }}
+          verify
