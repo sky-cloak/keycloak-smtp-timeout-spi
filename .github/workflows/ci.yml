@@ -47,8 +47,12 @@ jobs:
           cache: maven
 
       # Starts Keycloak, Postgres and a mail server with Docker, then runs the
-      # healthy mail, black-holed host and no-provider cases.
+      # healthy mail, black-holed host and no-provider cases. The Ryuk reaper
+      # container needs a start the runner's container runtime refuses; the
+      # tests close their own containers, so it is not needed.
       - name: Build the JAR and run SmtpTimeoutIT
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: "true"
         run: >
           mvn -B
           -Dkeycloak.version=${{ matrix.keycloak }}
