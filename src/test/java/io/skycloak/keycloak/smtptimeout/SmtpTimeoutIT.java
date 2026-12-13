@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -15,17 +16,22 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.security.KeyStore;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,6 +61,8 @@ class SmtpTimeoutIT {
 
     /** Cap of 5 seconds plus room for the request itself and for the polling interval. */
     private static final long CAPPED_LIMIT_MILLIS = 8_000;
+    /** The cap is 5 seconds, so a request held by the black hole takes close to that, not less. */
+    private static final long CAP_FLOOR_MILLIS = 4_500;
     /** Keycloak's own sender waits 10 seconds for a reply, so anything near that shows the guard is off. */
     private static final long UNGUARDED_FLOOR_MILLIS = 9_000;
 
@@ -65,6 +73,7 @@ class SmtpTimeoutIT {
     private PostgreSQLContainer<?> postgres;
     private GenericContainer<?> keycloak;
     private BlackHole blackHole;
+    private Path trustedCertificate;
 
     @BeforeEach
     void startNetwork() {
@@ -87,7 +96,9 @@ class SmtpTimeoutIT {
 
     @Test
     void healthyMailServerReceivesTheMailWithTheRealmsSettings() throws Exception {
-        try (GenericContainer<?> mail = mailServer()) {
+        try (GenericContainer<?> mail = mailServer()
+                .withEnv("MP_SMTP_AUTH_ACCEPT_ANY", "1")
+                .withEnv("MP_SMTP_AUTH_ALLOW_INSECURE", "1")) {
             mail.start();
             startKeycloak(true);
             createRealm(Map.of(
@@ -107,6 +118,43 @@ class SmtpTimeoutIT {
             JsonNode message = awaitMessage(mail);
             assertEquals(FROM, message.at("/From/Address").asText());
             assertEquals("Example Sender", message.at("/From/Name").asText());
+            assertEquals(USER_EMAIL, message.at("/To/0/Address").asText());
+        }
+    }
+
+    @Test
+    void startTlsAndAuthSettingsReachTheMailServerUnchanged() throws Exception {
+        Path certificates = Files.createTempDirectory("smtp-tls");
+        Path certificate = certificates.resolve("tls.crt");
+        Path key = certificates.resolve("tls.key");
+        generateCertificate(certificates, certificate, key);
+        trustedCertificate = certificate;
+        try (GenericContainer<?> mail = mailServer()
+                // The server accepts only this user and password, and only after STARTTLS, so a delivered
+                // message shows the provider sent exactly these over the upgraded connection.
+                .withEnv("MP_SMTP_AUTH", "mailer:mailer-pass")
+                .withEnv("MP_SMTP_REQUIRE_STARTTLS", "1")
+                .withEnv("MP_SMTP_TLS_CERT", "/certs/tls.crt")
+                .withEnv("MP_SMTP_TLS_KEY", "/certs/tls.key")
+                .withCopyFileToContainer(MountableFile.forHostPath(certificate), "/certs/tls.crt")
+                .withCopyFileToContainer(MountableFile.forHostPath(key), "/certs/tls.key")) {
+            mail.start();
+            startKeycloak(true);
+            createRealm(Map.of(
+                    "host", "mail",
+                    "port", "1025",
+                    "from", FROM,
+                    "auth", "true",
+                    "user", "mailer",
+                    "password", "mailer-pass",
+                    "ssl", "false",
+                    "starttls", "true"));
+
+            long took = failedLogin();
+
+            assertTrue(took < CAPPED_LIMIT_MILLIS, "login took " + took + " ms");
+            JsonNode message = awaitMessage(mail);
+            assertEquals(FROM, message.at("/From/Address").asText());
             assertEquals(USER_EMAIL, message.at("/To/0/Address").asText());
         }
     }
@@ -145,6 +193,8 @@ class SmtpTimeoutIT {
 
         Probe probe = observeFailedLogin();
 
+        assertTrue(blackHole.connections.get() > 0, "Keycloak never reached the black-holed host");
+        assertTrue(probe.requestMillis >= CAP_FLOOR_MILLIS, "login took only " + probe.requestMillis + " ms");
         assertTrue(probe.requestMillis < CAPPED_LIMIT_MILLIS, "login took " + probe.requestMillis + " ms");
     }
 
@@ -166,17 +216,15 @@ class SmtpTimeoutIT {
     // ---- environment ------------------------------------------------------------------------
 
     private GenericContainer<?> mailServer() {
-        return new GenericContainer<>("axllent/mailpit:v1.21")
+        return new GenericContainer<>("axllent/mailpit:v1.21.8")
                 .withNetwork(network)
                 .withNetworkAliases("mail")
-                .withEnv("MP_SMTP_AUTH_ACCEPT_ANY", "1")
-                .withEnv("MP_SMTP_AUTH_ALLOW_INSECURE", "1")
                 .withExposedPorts(1025, 8025)
                 .waitingFor(Wait.forHttp("/api/v1/info").forPort(8025));
     }
 
     private void startKeycloak(boolean withProvider) {
-        postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+        postgres = new PostgreSQLContainer<>("postgres:16.6-alpine")
                 .withNetwork(network)
                 .withNetworkAliases("db")
                 .withDatabaseName("keycloak")
@@ -197,12 +245,41 @@ class SmtpTimeoutIT {
                 .withExposedPorts(8080)
                 .withCommand("start-dev")
                 .waitingFor(Wait.forHttp("/realms/master").forPort(8080).withStartupTimeout(Duration.ofMinutes(4)));
+        if (trustedCertificate != null) {
+            // Keycloak trusts every certificate placed in its truststores directory.
+            keycloak.withCopyFileToContainer(MountableFile.forHostPath(trustedCertificate),
+                    "/opt/keycloak/conf/truststores/mail.crt");
+        }
         if (withProvider) {
             keycloak.withCopyFileToContainer(
                     MountableFile.forHostPath(Path.of(PROVIDER_JAR).toAbsolutePath()),
                     "/opt/keycloak/providers/keycloak-smtp-timeout-spi.jar");
         }
         keycloak.start();
+    }
+
+    /** A self-signed certificate for the host name "mail", written as PEM files. */
+    private static void generateCertificate(Path directory, Path certificate, Path key) throws Exception {
+        Path store = directory.resolve("tls.p12");
+        Path keytool = Path.of(System.getProperty("java.home"), "bin", "keytool");
+        Process process = new ProcessBuilder(keytool.toString(), "-genkeypair", "-alias", "mail", "-keyalg", "RSA",
+                "-keysize", "2048", "-validity", "2", "-dname", "CN=mail", "-ext", "SAN=dns:mail",
+                "-storetype", "PKCS12", "-keystore", store.toString(), "-storepass", "changeit")
+                .redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), output);
+
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(store)) {
+            keyStore.load(in, "changeit".toCharArray());
+        }
+        Base64.Encoder pem = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+        Files.writeString(certificate, "-----BEGIN CERTIFICATE-----\n"
+                + pem.encodeToString(keyStore.getCertificate("mail").getEncoded())
+                + "\n-----END CERTIFICATE-----\n");
+        Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n"
+                + pem.encodeToString(keyStore.getKey("mail", "changeit".toCharArray()).getEncoded())
+                + "\n-----END PRIVATE KEY-----\n");
     }
 
     private Map<String, String> blackHoleSmtp(Map<String, String> extra) {
@@ -294,6 +371,8 @@ class SmtpTimeoutIT {
     /** Runs the failed login while polling Postgres for the longest "idle in transaction" connection. */
     private Probe observeFailedLogin() throws Exception {
         AtomicLong longestIdle = new AtomicLong();
+        AtomicInteger samples = new AtomicInteger();
+        AtomicReference<Throwable> pollerFailure = new AtomicReference<>();
         AtomicBoolean running = new AtomicBoolean(true);
         Thread poller = new Thread(() -> {
             try (Connection connection = DriverManager.getConnection(postgres.getJdbcUrl(), "keycloak", "keycloak");
@@ -305,12 +384,13 @@ class SmtpTimeoutIT {
                                     + "and state = 'idle in transaction' and pid <> pg_backend_pid()")) {
                         rs.next();
                         longestIdle.accumulateAndGet(rs.getLong(1), Math::max);
+                        samples.incrementAndGet();
                     }
                     Thread.sleep(200);
                 }
             } catch (Exception e) {
                 if (running.get()) {
-                    throw new IllegalStateException(e);
+                    pollerFailure.set(e);
                 }
             }
         });
@@ -320,10 +400,15 @@ class SmtpTimeoutIT {
             long took = failedLogin();
             // One more look after the response, in case the connection is released late.
             Thread.sleep(500);
+            running.set(false);
+            poller.join(2_000);
+            if (pollerFailure.get() != null) {
+                throw new AssertionError("polling Postgres failed", pollerFailure.get());
+            }
+            assertTrue(samples.get() > 0, "Postgres was never sampled");
             return new Probe(took, longestIdle.get());
         } finally {
             running.set(false);
-            poller.join(2_000);
         }
     }
 

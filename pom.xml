@@ -32,7 +32,19 @@
         <jakarta.mail.version>2.1.3</jakarta.mail.version>
         <junit.version>5.10.2</junit.version>
         <testcontainers.version>1.20.4</testcontainers.version>
+        <!-- Keycloak brings an older commons-lang3, and Testcontainers' file copy then fails silently and Keycloak starts without the JAR. -->
+        <commons-lang3.version>3.18.0</commons-lang3.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.apache.commons</groupId>
+                <artifactId>commons-lang3</artifactId>
+                <version>${commons-lang3.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <!-- Keycloak and the mail library are provided by the server at runtime. -->
@@ -137,7 +149,6 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <version>3.2.5</version>
                 <configuration>
                     <excludes>
                         <exclude>**/*IT.java</exclude>
@@ -148,7 +159,6 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
-                <version>3.2.5</version>
                 <configuration>
                     <systemPropertyVariables>
                         <keycloak.image.version>${keycloak.image.version}</keycloak.image.version>

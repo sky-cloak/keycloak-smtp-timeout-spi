@@ -16,11 +16,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
           cache: maven
 
       - name: Verify tag matches pom version
@@ -34,13 +34,13 @@ jobs:
           echo "Releasing $POM_VERSION"
 
       - name: Build release JAR against Keycloak 26.1.4
-        run: mvn -B -Dkeycloak.version=26.1.4 package -DskipTests
+        run: mvn -B -Dkeycloak.version=26.1.4 package
 
       - name: Check the JAR also compiles against Keycloak 25.0.6
         run: |
           mvn -B -Dkeycloak.version=25.0.6 clean compile
           # Rebuild the artifact we ship.
-          mvn -B -Dkeycloak.version=26.1.4 package -DskipTests
+          mvn -B -Dkeycloak.version=26.1.4 package
 
       - name: Create release and attach JAR
         env:
@@ -66,6 +66,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Choose the image tags
+        id: tags
+        run: |
+          TAGS="ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:${GITHUB_REF_NAME}"
+          # Pre-release tags never move latest.
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            TAGS+=$'\n'"ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:latest"
+          fi
+          {
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Build and push provider image
         uses: docker/build-push-action@v6
         with:
@@ -73,6 +87,4 @@ jobs:
           file: ./Dockerfile
           push: true
           platforms: linux/amd64
-          tags: |
-            ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:${{ github.ref_name }}
-            ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:latest
+          tags: ${{ steps.tags.outputs.tags }}
