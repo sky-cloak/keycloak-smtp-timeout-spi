@@ -33,8 +33,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.testcontainers.DockerClientFactory;
 import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
@@ -74,6 +76,14 @@ class SmtpTimeoutIT {
     private GenericContainer<?> keycloak;
     private BlackHole blackHole;
     private Path trustedCertificate;
+
+    @BeforeAll
+    static void recordTestcontainersSession() throws IOException {
+        String sessionFile = System.getenv("TESTCONTAINERS_SESSION_FILE");
+        if (sessionFile != null) {
+            Files.writeString(Path.of(sessionFile), DockerClientFactory.SESSION_ID);
+        }
+    }
 
     @BeforeEach
     void startNetwork() {

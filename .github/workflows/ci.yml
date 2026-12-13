@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        keycloak: ["25.0.6", "26.1.4", "26.8.2"]
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.5.0", "26.8.2"]
     steps:
       - uses: actions/checkout@v6
 
@@ -35,7 +35,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        keycloak: ["25.0.6", "26.1.4", "26.8.2"]
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.5.0", "26.8.2"]
+    env:
+      TESTCONTAINERS_SESSION_NAME: smtp-timeout-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.keycloak }}.session
     steps:
       - uses: actions/checkout@v6
 
@@ -46,15 +48,41 @@ jobs:
           java-version: "17"
           cache: maven
 
-      # Starts Keycloak, Postgres and a mail server with Docker, then runs the
-      # healthy mail, black-holed host and no-provider cases. The Ryuk reaper
-      # container needs a start the runner's container runtime refuses; the
-      # tests close their own containers, so it is not needed.
       - name: Build the JAR and run SmtpTimeoutIT
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
+          TESTCONTAINERS_SESSION_FILE: ${{ runner.temp }}/${{ env.TESTCONTAINERS_SESSION_NAME }}
         run: >
           mvn -B
           -Dkeycloak.version=${{ matrix.keycloak }}
           -Dkeycloak.image.version=${{ matrix.keycloak }}
           verify
+
+      # Remove resources from this matrix job if the test process was interrupted.
+      - name: Clean up Testcontainers resources
+        if: always()
+        shell: bash
+        env:
+          TESTCONTAINERS_SESSION_FILE: ${{ runner.temp }}/${{ env.TESTCONTAINERS_SESSION_NAME }}
+        run: |
+          if [[ ! -s "$TESTCONTAINERS_SESSION_FILE" ]]; then
+            exit 0
+          fi
+
+          session_id=$(<"$TESTCONTAINERS_SESSION_FILE")
+          if [[ ! "$session_id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+            exit 1
+          fi
+          filter="label=org.testcontainers.sessionId=$session_id"
+
+          containers=$(docker ps -aq --filter "$filter")
+          if [[ -n "$containers" ]]; then
+            mapfile -t container_ids <<< "$containers"
+            docker rm -fv "${container_ids[@]}"
+          fi
+          networks=$(docker network ls -q --filter "$filter")
+          if [[ -n "$networks" ]]; then
+            mapfile -t network_ids <<< "$networks"
+            docker network rm "${network_ids[@]}"
+          fi
+          rm -f "$TESTCONTAINERS_SESSION_FILE"

@@ -10,6 +10,7 @@ Keycloak sends realm mail while the request's database transaction is open. A ma
 - A realm with no timeout set, or one longer than 5 seconds, sends with 5 seconds.
 - A realm that sets a shorter value keeps it. Set it in the realm's SMTP attributes, in milliseconds: `connectionTimeout`, `timeout` (read) and `writeTimeout`. Zero, negative and unparseable values are treated as unset.
 - Host, port, TLS, STARTTLS, auth, from, reply-to and envelope sender are used exactly as Keycloak's own sender uses them.
+- Keycloak 26.5.0 and later use the stock sender with capped settings. On earlier versions the provider sends the mail itself, using Keycloak's authenticators from 26.2.0 onward.
 - The cap applies to SMTP set in the admin console or by any other means. Stored realm settings are not changed.
 - Every mail path (event listener, verify email, reset password) goes through the provider.
 

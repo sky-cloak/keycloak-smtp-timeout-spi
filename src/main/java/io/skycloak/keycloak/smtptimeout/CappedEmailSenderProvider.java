@@ -12,6 +12,7 @@ import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeMultipart;
 import jakarta.mail.internet.MimeUtility;
 import org.jboss.logging.Logger;
+import org.keycloak.common.Version;
 import org.keycloak.common.enums.HostnameVerificationPolicy;
 import org.keycloak.email.EmailException;
 import org.keycloak.email.EmailSenderProvider;
@@ -25,10 +26,12 @@ import org.keycloak.vault.VaultStringSecret;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.UnsupportedEncodingException;
-import java.nio.charset.StandardCharsets;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 
@@ -36,11 +39,9 @@ import java.util.Properties;
  * Sends realm mail the way Keycloak's default sender does, with connect, read and write
  * timeouts of at most {@link SmtpTimeouts#CAP_MILLIS} milliseconds each.
  *
- * <p>Keycloak releases that read the three timeouts from the realm settings (those with the
- * {@code EmailAuthenticator} SPI, which also brings token authentication) are wrapped: the stock
- * sender gets the realm settings with the timeouts capped, so everything else it does stays as it is.
- * Earlier releases fix the timeouts at 10 seconds, set no write timeout and have no hook to change
- * them, so the send is reproduced here instead.
+ * <p>Keycloak 26.5 and later read timeouts from the realm settings, so their stock sender
+ * gets a capped copy of those settings. Earlier releases hard-code their timeouts, so the
+ * provider sends the mail and uses Keycloak's authenticators where available.
  */
 public class CappedEmailSenderProvider implements EmailSenderProvider {
 
@@ -48,7 +49,9 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
     private static final String SUPPORTED_SSL_PROTOCOLS = supportedSslProtocols();
 
     private static final String STOCK_SENDER_ID = "default";
-    private static final boolean STOCK_READS_TIMEOUTS = isPresent("org.keycloak.email.EmailAuthenticator");
+    private static final boolean STOCK_READS_TIMEOUTS = stockReadsTimeouts(Version.VERSION);
+    private static final Class<?> STOCK_AUTHENTICATOR = stockAuthenticatorType();
+    private static final Method STOCK_VALIDATE = stockValidateMethod();
 
     private final KeycloakSession session;
 
@@ -92,6 +95,12 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
             if (from == null) {
                 throw new EmailException("No sender address configured in the realm settings for emails");
             }
+            if (STOCK_AUTHENTICATOR != null) {
+                props.setProperty("mail.from", from);
+                if ("token".equals(config.get("authType"))) {
+                    props.setProperty("mail.smtp.auth.mechanisms", "XOAUTH2");
+                }
+            }
             String fromDisplayName = config.get("fromDisplayName");
             String replyTo = config.get("replyTo");
             String replyToDisplayName = config.get("replyToDisplayName");
@@ -123,7 +132,9 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
             msg.setSentDate(new Date());
 
             transport = mailSession.getTransport("smtp");
-            if (auth) {
+            if (STOCK_AUTHENTICATOR != null) {
+                connectWithStockAuthenticator(config, transport, auth);
+            } else if (auth) {
                 try (VaultStringSecret secret = session.vault().getStringSecret(config.get("password"))) {
                     transport.connect(config.get("user"), secret.get().orElse(config.get("password")));
                 }
@@ -152,15 +163,15 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
      * them on releases that do not.
      */
     public void validate(Map<String, String> config) throws EmailException {
-        if (!STOCK_READS_TIMEOUTS) {
+        if (STOCK_VALIDATE == null) {
             return;
         }
         EmailSenderProvider stock = stockSender();
         try {
-            stock.getClass().getMethod("validate", Map.class).invoke(stock, config);
+            STOCK_VALIDATE.invoke(stock, capped(config));
         } catch (InvocationTargetException e) {
-            if (e.getCause() instanceof EmailException) {
-                throw (EmailException) e.getCause();
+            if (e.getCause() instanceof EmailException emailException) {
+                throw emailException;
             }
             throw new EmailException("Error when validating the email settings", e.getCause());
         } catch (ReflectiveOperationException e) {
@@ -177,20 +188,66 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
     }
 
     private EmailSenderProvider stockSender() throws EmailException {
+        return stockFactory().create(session);
+    }
+
+    private EmailSenderProviderFactory stockFactory() throws EmailException {
         EmailSenderProviderFactory factory = (EmailSenderProviderFactory) session.getKeycloakSessionFactory()
                 .getProviderFactory(EmailSenderProvider.class, STOCK_SENDER_ID);
         if (factory == null) {
             throw new EmailException("The stock email sender is not available");
         }
-        return factory.create(session);
+        return factory;
     }
 
-    private static boolean isPresent(String className) {
+    void connectWithStockAuthenticator(Map<String, String> config, Transport transport, boolean auth)
+            throws ReflectiveOperationException, EmailException {
+        EmailSenderProviderFactory factory = stockFactory();
+        Map<?, ?> authenticators = (Map<?, ?>) factory.getClass().getMethod("getEmailAuthenticators").invoke(factory);
+        String type = auth ? config.getOrDefault("authType", "basic").toUpperCase(Locale.ROOT) : "NONE";
+        Object authenticator = authenticators.entrySet().stream()
+                .filter(entry -> ((Enum<?>) entry.getKey()).name().equals(type))
+                .map(Map.Entry::getValue)
+                .findFirst()
+                .orElseThrow(() -> new EmailException("The stock email authenticator is not available"));
         try {
-            Class.forName(className, false, CappedEmailSenderProvider.class.getClassLoader());
-            return true;
-        } catch (ClassNotFoundException e) {
+            STOCK_AUTHENTICATOR.getMethod("connect", KeycloakSession.class, Map.class, Transport.class)
+                    .invoke(authenticator, session, config, transport);
+        } catch (InvocationTargetException e) {
+            if (e.getCause() instanceof EmailException emailException) {
+                throw emailException;
+            }
+            throw e;
+        }
+    }
+
+    static boolean stockReadsTimeouts(String version) {
+        String[] parts = version.split("\\.", 3);
+        if (parts.length < 2) {
             return false;
+        }
+        try {
+            int major = Integer.parseInt(parts[0]);
+            int minor = Integer.parseInt(parts[1]);
+            return major > 26 || (major == 26 && minor >= 5);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static Class<?> stockAuthenticatorType() {
+        try {
+            return Class.forName("org.keycloak.email.EmailAuthenticator", false, CappedEmailSenderProvider.class.getClassLoader());
+        } catch (ClassNotFoundException e) {
+            return null;
+        }
+    }
+
+    private static Method stockValidateMethod() {
+        try {
+            return EmailSenderProvider.class.getMethod("validate", Map.class);
+        } catch (NoSuchMethodException e) {
+            return null;
         }
     }
 
