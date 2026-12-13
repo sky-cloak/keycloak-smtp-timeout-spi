@@ -78,6 +78,7 @@ jobs:
           path: target
 
       - name: Run SmtpTimeoutIT
+        id: smtp-timeout-it
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
           TESTCONTAINERS_SESSION_FILE: ${{ runner.temp }}/${{ env.TESTCONTAINERS_SESSION_NAME }}
@@ -85,6 +86,17 @@ jobs:
           mvn -B
           -Dkeycloak.image.version=${{ matrix.keycloak }}
           test-compile failsafe:integration-test failsafe:verify
+
+      - name: Report Docker startup after integration failure
+        if: failure() && steps.smtp-timeout-it.outcome == 'failure'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          if docker run --rm --entrypoint /bin/true testcontainers/sshd:1.2.0; then
+            echo 'Docker started the probe container after SmtpTimeoutIT failed. See the integration test log for the failure.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Docker could not start the probe container on this runner. See the Docker startup error in this step log.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       # Remove resources from this matrix job if the test process was interrupted.
       - name: Clean up Testcontainers resources
