@@ -37,6 +37,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
@@ -103,15 +104,6 @@ class SmtpTimeoutIT {
             blackHole.close();
         }
         network.close();
-        if (trustedCertificate != null) {
-            Path directory = trustedCertificate.getParent();
-            try (var files = Files.list(directory)) {
-                for (Path file : (Iterable<Path>) files::iterator) {
-                    Files.deleteIfExists(file);
-                }
-            }
-            Files.deleteIfExists(directory);
-        }
     }
 
     @Test
@@ -150,8 +142,7 @@ class SmtpTimeoutIT {
     }
 
     @Test
-    void startTlsAndAuthSettingsReachTheMailServerUnchanged() throws Exception {
-        Path certificates = Files.createTempDirectory("smtp-tls");
+    void startTlsAndAuthSettingsReachTheMailServerUnchanged(@TempDir Path certificates) throws Exception {
         Path certificate = certificates.resolve("tls.crt");
         Path key = certificates.resolve("tls.key");
         trustedCertificate = certificate;
@@ -457,9 +448,7 @@ class SmtpTimeoutIT {
                     Thread.sleep(200);
                 }
             } catch (Exception e) {
-                if (running.get()) {
-                    pollerFailure.set(e);
-                }
+                pollerFailure.set(e);
             }
         });
         poller.setDaemon(true);
@@ -470,6 +459,7 @@ class SmtpTimeoutIT {
             Thread.sleep(500);
             running.set(false);
             poller.join(2_000);
+            assertTrue(!poller.isAlive(), "Postgres poller did not stop");
             if (pollerFailure.get() != null) {
                 throw new AssertionError("polling Postgres failed", pollerFailure.get());
             }
