@@ -92,6 +92,15 @@ class SmtpTimeoutIT {
             blackHole.close();
         }
         network.close();
+        if (trustedCertificate != null) {
+            Path directory = trustedCertificate.getParent();
+            try (var files = Files.list(directory)) {
+                for (Path file : (Iterable<Path>) files::iterator) {
+                    Files.deleteIfExists(file);
+                }
+            }
+            Files.deleteIfExists(directory);
+        }
     }
 
     @Test
@@ -127,8 +136,8 @@ class SmtpTimeoutIT {
         Path certificates = Files.createTempDirectory("smtp-tls");
         Path certificate = certificates.resolve("tls.crt");
         Path key = certificates.resolve("tls.key");
-        generateCertificate(certificates, certificate, key);
         trustedCertificate = certificate;
+        generateCertificate(certificates, certificate, key);
         try (GenericContainer<?> mail = mailServer()
                 // The server accepts only this user and password, and only after STARTTLS, so a delivered
                 // message shows the provider sent exactly these over the upgraded connection.

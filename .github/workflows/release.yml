@@ -36,9 +36,11 @@ jobs:
       - name: Build release JAR against Keycloak 26.1.4
         run: mvn -B -Dkeycloak.version=26.1.4 package
 
-      - name: Check the JAR also compiles against Keycloak 25.0.6
+      - name: Check the JAR also compiles against Keycloak 25.0.6 and passes its unit tests on 26.8.2
         run: |
           mvn -B -Dkeycloak.version=25.0.6 clean compile
+          # The newest baked line takes a different sender path, so run the unit tests there too.
+          mvn -B -Dkeycloak.version=26.8.2 clean test
           # Rebuild the artifact we ship.
           mvn -B -Dkeycloak.version=26.1.4 package
 
