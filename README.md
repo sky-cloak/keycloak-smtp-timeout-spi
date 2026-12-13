@@ -32,16 +32,17 @@ COPY --from=ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:vX.Y.Z /jars/*.jar /opt/
 mvn test                                  # unit tests
 mvn -DskipITs package                     # target/keycloak-smtp-timeout-spi.jar
 mvn verify                                # also runs SmtpTimeoutIT, which needs Docker
-mvn -Dkeycloak.version=25.0.6 -Dkeycloak.image.version=25.0.6 verify
+mvn -Dkeycloak.image.version=25.0.6 verify # test the default build against Keycloak 25.0.6
 ```
 
 `SmtpTimeoutIT` starts Keycloak, Postgres and a mail server with Testcontainers and covers:
 
-- mail to a healthy server arriving with the realm's from address and recipient;
+- mail to a healthy server arriving with the realm's from address, reply-to, envelope sender and recipient;
 - a black-holed SMTP host (accepts TCP, never answers) with the email event listener on and a failed login: the request returns within the cap plus a margin and no connection stays idle in transaction longer than that;
 - a realm timeout shorter than the cap being kept, and a longer one lowered;
+- an SMTP connection timing out near the cap when the destination container drops SYN packets using `NET_ADMIN`;
 - the same black-holed case without the provider, where the connection is held well past 5 seconds.
 
 ## Release
 
-Bump `version` in `pom.xml`, merge, then push the tag `vX.Y.Z` matching it. The release workflow attaches the JAR to a GitHub release and pushes the provider image to GHCR.
+Bump `version` in `pom.xml`, merge, then push the tag `vX.Y.Z` matching it. The release workflow pushes the provider image to GHCR before attaching the JAR to a GitHub release.

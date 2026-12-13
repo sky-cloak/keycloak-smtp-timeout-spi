@@ -204,7 +204,13 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
             throws ReflectiveOperationException, EmailException {
         EmailSenderProviderFactory factory = stockFactory();
         Map<?, ?> authenticators = (Map<?, ?>) factory.getClass().getMethod("getEmailAuthenticators").invoke(factory);
-        String type = auth ? config.getOrDefault("authType", "basic").toUpperCase(Locale.ROOT) : "NONE";
+        String authType = config.get("authType");
+        String type;
+        if (auth) {
+            type = authType == null || authType.isBlank() ? "BASIC" : authType.toUpperCase(Locale.ROOT);
+        } else {
+            type = "NONE";
+        }
         Object authenticator = authenticators.entrySet().stream()
                 .filter(entry -> ((Enum<?>) entry.getKey()).name().equals(type))
                 .map(Map.Entry::getValue)

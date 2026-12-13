@@ -24,7 +24,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.release>17</maven.compiler.release>
 
-        <!-- Compile against 26.x; the same JAR is also built against 25.x in CI. Override: mvn -Dkeycloak.version=25.0.6 package -->
+        <!-- Release compile target. The unit-test matrix can override it to check other Keycloak versions. -->
         <keycloak.version>26.1.4</keycloak.version>
         <!-- Keycloak image the integration tests start. -->
         <keycloak.image.version>26.1.4</keycloak.image.version>

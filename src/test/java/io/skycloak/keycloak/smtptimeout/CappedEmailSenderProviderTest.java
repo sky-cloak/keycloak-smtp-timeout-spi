@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import jakarta.mail.Transport;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.util.HashMap;
@@ -13,7 +14,10 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.keycloak.common.Version;
+import org.keycloak.email.DefaultEmailSenderProviderFactory;
 import org.keycloak.email.EmailException;
 import org.keycloak.email.EmailSenderProvider;
 import org.keycloak.email.EmailSenderProviderFactory;
@@ -111,6 +115,34 @@ class CappedEmailSenderProviderTest {
 
     @Test
     @EnabledIf("usesStockAuthenticator")
+    void stockAuthenticatorMethodsMatchTheSignaturesUsedByTheProvider() throws Exception {
+        assertEquals(Map.class, DefaultEmailSenderProviderFactory.class.getMethod("getEmailAuthenticators").getReturnType());
+        Class<?> authenticatorType = Class.forName("org.keycloak.email.EmailAuthenticator");
+        assertEquals(void.class, authenticatorType.getMethod("connect",
+                KeycloakSession.class, Map.class, Transport.class).getReturnType());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "   "})
+    @EnabledIf("usesStockAuthenticator")
+    void blankAuthTypeUsesTheBasicAuthenticator(String authType) throws Exception {
+        Class<?> authenticatorType = Class.forName("org.keycloak.email.EmailAuthenticator");
+        AtomicReference<Object> forwardedConfig = new AtomicReference<>();
+        Object authenticator = stub(authenticatorType, (proxy, method, args) -> {
+            assertEquals("connect", method.getName());
+            forwardedConfig.set(args[1]);
+            return null;
+        });
+        KeycloakSession session = sessionWith(new StockFactory(null, Map.of(AuthType.BASIC, authenticator)));
+        Map<String, String> config = Map.of("auth", "true", "authType", authType);
+
+        new CappedEmailSenderProvider(session).connectWithStockAuthenticator(config, null, true);
+
+        assertSame(config, forwardedConfig.get());
+    }
+
+    @Test
+    @EnabledIf("usesStockAuthenticator")
     void theCappedSenderUsesKeycloaksTokenAuthenticatorOnOlderReleases() throws Exception {
         Class<?> authenticatorType = Class.forName("org.keycloak.email.EmailAuthenticator");
         AtomicReference<Object[]> call = new AtomicReference<>();
@@ -161,6 +193,7 @@ class CappedEmailSenderProviderTest {
     }
 
     private enum AuthType {
+        BASIC,
         TOKEN
     }
 

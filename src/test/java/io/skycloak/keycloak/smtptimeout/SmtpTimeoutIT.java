@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.dockerjava.api.model.Capability;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -120,16 +121,19 @@ class SmtpTimeoutIT {
                 .withEnv("MP_SMTP_AUTH_ALLOW_INSECURE", "1")) {
             mail.start();
             startKeycloak(true);
-            createRealm(Map.of(
-                    "host", "mail",
-                    "port", "1025",
-                    "from", FROM,
-                    "fromDisplayName", "Example Sender",
-                    "auth", "true",
-                    "user", "mailer",
-                    "password", "mailer-pass",
-                    "ssl", "false",
-                    "starttls", "false"));
+            createRealm(Map.ofEntries(
+                    Map.entry("host", "mail"),
+                    Map.entry("port", "1025"),
+                    Map.entry("from", FROM),
+                    Map.entry("fromDisplayName", "Example Sender"),
+                    Map.entry("replyTo", "replies@example.org"),
+                    Map.entry("replyToDisplayName", "Example Replies"),
+                    Map.entry("envelopeFrom", "bounces@example.org"),
+                    Map.entry("auth", "true"),
+                    Map.entry("user", "mailer"),
+                    Map.entry("password", "mailer-pass"),
+                    Map.entry("ssl", "false"),
+                    Map.entry("starttls", "false")));
 
             long took = failedLogin();
 
@@ -138,6 +142,10 @@ class SmtpTimeoutIT {
             assertEquals(FROM, message.at("/From/Address").asText());
             assertEquals("Example Sender", message.at("/From/Name").asText());
             assertEquals(USER_EMAIL, message.at("/To/0/Address").asText());
+            assertEquals("replies@example.org", message.at("/ReplyTo/0/Address").asText());
+            assertEquals("Example Replies", message.at("/ReplyTo/0/Name").asText());
+            String url = mailApi(mail) + "/message/" + message.path("ID").asText();
+            assertEquals("bounces@example.org", getJson(url).path("ReturnPath").asText());
         }
     }
 
@@ -215,6 +223,37 @@ class SmtpTimeoutIT {
         assertTrue(blackHole.connections.get() > 0, "Keycloak never reached the black-holed host");
         assertTrue(probe.requestMillis >= CAP_FLOOR_MILLIS, "login took only " + probe.requestMillis + " ms");
         assertTrue(probe.requestMillis < CAPPED_LIMIT_MILLIS, "login took " + probe.requestMillis + " ms");
+    }
+
+    @Test
+    void smtpConnectionTimeoutIsCappedWhenTcpDoesNotConnect() throws Exception {
+        // Drop SYNs in the destination container's network namespace so TCP never connects.
+        try (GenericContainer<?> destination = new GenericContainer<>("nicolaka/netshoot:v0.13")
+                .withNetwork(network)
+                .withNetworkAliases("smtp-drop")
+                .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withCapAdd(Capability.NET_ADMIN))
+                .withCommand("sh", "-ec", "iptables -A INPUT -p tcp --dport 1025 --syn -j DROP;"
+                        + " echo 'SMTP drop rule ready'; exec sleep 86400")
+                .waitingFor(Wait.forLogMessage(".*SMTP drop rule ready.*\\n", 1))) {
+            destination.start();
+            startKeycloak(true);
+            createRealm(Map.of(
+                    "host", "smtp-drop",
+                    "port", "1025",
+                    "from", FROM,
+                    "connectionTimeout", "60000",
+                    "timeout", "60000",
+                    "writeTimeout", "60000"));
+
+            long took = failedLogin();
+
+            var rules = destination.execInContainer("iptables", "-L", "INPUT", "-vxn");
+            assertEquals(0, rules.getExitCode(), rules.getStderr());
+            assertTrue(rules.getStdout().lines().anyMatch(line -> line.matches("\\s*[1-9][0-9]*\\s+\\d+\\s+DROP\\s+.*")),
+                    "Keycloak never attempted the TCP connection");
+            assertTrue(took >= CAP_FLOOR_MILLIS, "login took only " + took + " ms");
+            assertTrue(took < CAPPED_LIMIT_MILLIS, "login took " + took + " ms");
+        }
     }
 
     /** The same scenario without the provider, so the tests above cannot pass by chance. */
@@ -369,17 +408,27 @@ class SmtpTimeoutIT {
     }
 
     private JsonNode awaitMessage(GenericContainer<?> mail) throws Exception {
-        String url = "http://" + mail.getHost() + ":" + mail.getMappedPort(8025) + "/api/v1/messages";
+        String url = mailApi(mail) + "/messages";
         long deadline = System.currentTimeMillis() + 15_000;
         while (System.currentTimeMillis() < deadline) {
-            JsonNode body = json.readTree(http.send(HttpRequest.newBuilder(URI.create(url)).build(),
-                    HttpResponse.BodyHandlers.ofString()).body());
+            JsonNode body = getJson(url);
             if (body.path("messages").size() > 0) {
                 return body.path("messages").get(0);
             }
             Thread.sleep(250);
         }
         throw new AssertionError("no mail reached the mail server");
+    }
+
+    private static String mailApi(GenericContainer<?> mail) {
+        return "http://" + mail.getHost() + ":" + mail.getMappedPort(8025) + "/api/v1";
+    }
+
+    private JsonNode getJson(String url) throws IOException, InterruptedException {
+        HttpResponse<String> response = http.send(HttpRequest.newBuilder(URI.create(url)).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        return json.readTree(response.body());
     }
 
     // ---- observing the database -------------------------------------------------------------
