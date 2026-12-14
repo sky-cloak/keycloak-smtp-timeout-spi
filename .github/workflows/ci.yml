@@ -92,7 +92,7 @@ jobs:
         timeout-minutes: 1
         shell: bash
         run: |
-          if docker run --rm --entrypoint /bin/true testcontainers/sshd:1.2.0; then
+          if docker run --rm --entrypoint /bin/true postgres:16.6-alpine; then
             echo 'Docker started the probe container after SmtpTimeoutIT failed. See the integration test log for the failure.' >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'Docker could not start the probe container on this runner. See the Docker startup error in this step log.' >> "$GITHUB_STEP_SUMMARY"

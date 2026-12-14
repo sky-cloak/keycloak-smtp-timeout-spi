@@ -35,12 +35,12 @@ mvn verify                                # also runs SmtpTimeoutIT, which needs
 mvn -Dkeycloak.image.version=25.0.6 verify # test the default build against Keycloak 25.0.6
 ```
 
-`SmtpTimeoutIT` starts Keycloak, Postgres and a mail server with Testcontainers and covers:
+`SmtpTimeoutIT` starts Keycloak, Postgres and a mail server with Testcontainers, reaches test-host listeners through the Docker host gateway, and covers:
 
 - mail to a healthy server arriving with the realm's from address, reply-to, envelope sender and recipient;
 - a black-holed SMTP host (accepts TCP, never answers) with the email event listener on and a failed login: the request returns within the cap plus a margin and no connection stays idle in transaction longer than that;
 - a realm timeout shorter than the cap being kept, and a longer one lowered;
-- an SMTP connection timing out near the cap when the destination container drops SYN packets using `NET_ADMIN`;
+- an SMTP connection timing out near the cap when the destination listener has a full backlog and leaves new connections unanswered;
 - the same black-holed case without the provider, where the connection is held well past 5 seconds.
 
 ## Release

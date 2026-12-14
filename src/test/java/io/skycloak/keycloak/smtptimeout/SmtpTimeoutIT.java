@@ -5,12 +5,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.github.dockerjava.api.model.Capability;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -39,7 +40,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.testcontainers.DockerClientFactory;
-import org.testcontainers.Testcontainers;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.Network;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -62,6 +62,8 @@ class SmtpTimeoutIT {
     private static final String USER = "alice";
     private static final String USER_EMAIL = "alice@example.org";
     private static final String FROM = "noreply@example.org";
+    /** Name under which the Keycloak container reaches listeners in the test JVM. */
+    private static final String HOST_ALIAS = "test-host";
 
     /** Cap of 5 seconds plus room for the request itself and for the polling interval. */
     private static final long CAPPED_LIMIT_MILLIS = 8_000;
@@ -218,19 +220,12 @@ class SmtpTimeoutIT {
 
     @Test
     void smtpConnectionTimeoutIsCappedWhenTcpDoesNotConnect() throws Exception {
-        // Drop SYNs in the destination container's network namespace so TCP never connects.
-        try (GenericContainer<?> destination = new GenericContainer<>("nicolaka/netshoot:v0.13")
-                .withNetwork(network)
-                .withNetworkAliases("smtp-drop")
-                .withCreateContainerCmdModifier(cmd -> cmd.getHostConfig().withCapAdd(Capability.NET_ADMIN))
-                .withCommand("sh", "-ec", "iptables -A INPUT -p tcp --dport 1025 --syn -j DROP;"
-                        + " echo 'SMTP drop rule ready'; exec sleep 86400")
-                .waitingFor(Wait.forLogMessage(".*SMTP drop rule ready.*\\n", 1))) {
-            destination.start();
+        // A listener that never accepts and whose backlog is full leaves new connection attempts unanswered.
+        try (FullBacklog destination = new FullBacklog()) {
             startKeycloak(true);
             createRealm(Map.of(
-                    "host", "smtp-drop",
-                    "port", "1025",
+                    "host", HOST_ALIAS,
+                    "port", Integer.toString(destination.port()),
                     "from", FROM,
                     "connectionTimeout", "60000",
                     "timeout", "60000",
@@ -238,10 +233,7 @@ class SmtpTimeoutIT {
 
             long took = failedLogin();
 
-            var rules = destination.execInContainer("iptables", "-L", "INPUT", "-vxn");
-            assertEquals(0, rules.getExitCode(), rules.getStderr());
-            assertTrue(rules.getStdout().lines().anyMatch(line -> line.matches("\\s*[1-9][0-9]*\\s+\\d+\\s+DROP\\s+.*")),
-                    "Keycloak never attempted the TCP connection");
+            assertTrue(destination.leavesNewConnectionsUnanswered(), "the destination answered a new connection");
             assertTrue(took >= CAP_FLOOR_MILLIS, "login took only " + took + " ms");
             assertTrue(took < CAPPED_LIMIT_MILLIS, "login took " + took + " ms");
         }
@@ -291,6 +283,7 @@ class SmtpTimeoutIT {
                 .withEnv("KC_BOOTSTRAP_ADMIN_PASSWORD", "admin")
                 .withEnv("KEYCLOAK_ADMIN", "admin")
                 .withEnv("KEYCLOAK_ADMIN_PASSWORD", "admin")
+                .withExtraHost(HOST_ALIAS, "host-gateway")
                 .withExposedPorts(8080)
                 .withCommand("start-dev")
                 .waitingFor(Wait.forHttp("/realms/master").forPort(8080).withStartupTimeout(Duration.ofMinutes(4)));
@@ -333,7 +326,7 @@ class SmtpTimeoutIT {
 
     private Map<String, String> blackHoleSmtp(Map<String, String> extra) {
         java.util.Map<String, String> smtp = new java.util.HashMap<>(Map.of(
-                "host", "host.testcontainers.internal",
+                "host", HOST_ALIAS,
                 "port", Integer.toString(blackHole.port()),
                 "from", FROM,
                 "auth", "false",
@@ -494,8 +487,6 @@ class SmtpTimeoutIT {
             });
             acceptor.setDaemon(true);
             acceptor.start();
-            // Must be exposed before the Keycloak container starts so it can resolve host.testcontainers.internal.
-            Testcontainers.exposeHostPorts(port());
         }
 
         int port() {
@@ -510,6 +501,51 @@ class SmtpTimeoutIT {
                     socket.close();
                 }
             }
+        }
+    }
+
+    // ---- a listener whose queue is full, so new connections are never answered --------------
+
+    private static final class FullBacklog implements AutoCloseable {
+        private final ServerSocket server;
+        private final List<Socket> queued = new ArrayList<>();
+
+        FullBacklog() throws IOException {
+            server = new ServerSocket(0, 1, InetAddress.getByName("0.0.0.0"));
+            // Nothing calls accept, so connections pile up until the kernel stops answering new ones.
+            for (int i = 0; i < 16; i++) {
+                Socket socket = new Socket();
+                try {
+                    socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port()), 500);
+                    queued.add(socket);
+                } catch (IOException full) {
+                    socket.close();
+                    return;
+                }
+            }
+            server.close();
+            throw new IllegalStateException("the listener backlog never filled");
+        }
+
+        int port() {
+            return server.getLocalPort();
+        }
+
+        boolean leavesNewConnectionsUnanswered() throws IOException {
+            try (Socket socket = new Socket()) {
+                socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port()), 500);
+                return false;
+            } catch (SocketTimeoutException expected) {
+                return true;
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            for (Socket socket : queued) {
+                socket.close();
+            }
+            server.close();
         }
     }
 }
