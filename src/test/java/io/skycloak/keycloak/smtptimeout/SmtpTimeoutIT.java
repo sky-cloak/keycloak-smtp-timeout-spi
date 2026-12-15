@@ -377,7 +377,7 @@ class SmtpTimeoutIT {
         assertEquals(201, response.statusCode(), response.body());
     }
 
-    /** A password grant with a wrong password: 401 for the caller, LOGIN_ERROR for the event listeners. */
+    /** A password grant with a wrong password: refused as invalid_grant (401 before Keycloak 26.8, 400 after), LOGIN_ERROR for the event listeners. */
     private long failedLogin() throws Exception {
         String form = "grant_type=password&client_id=" + CLIENT + "&username=" + USER
                 + "&password=" + URLEncoder.encode("wrong-password", StandardCharsets.UTF_8);
@@ -387,7 +387,8 @@ class SmtpTimeoutIT {
                 .timeout(Duration.ofSeconds(60))
                 .POST(HttpRequest.BodyPublishers.ofString(form)).build(), HttpResponse.BodyHandlers.ofString());
         long took = (System.nanoTime() - start) / 1_000_000;
-        assertEquals(401, response.statusCode(), response.body());
+        assertTrue(response.statusCode() == 400 || response.statusCode() == 401, response.body());
+        assertTrue(response.body().contains("\"invalid_grant\""), response.body());
         return took;
     }
 
