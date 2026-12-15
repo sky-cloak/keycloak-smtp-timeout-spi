@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+  packages: write
+  checks: read
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: skycloak-build
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Require SmtpTimeoutIT to have passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.name | startswith("SmtpTimeoutIT")) | .conclusion')
+          total=$(grep -c . <<< "$runs" || true)
+          passed=$(grep -cx success <<< "$runs" || true)
+          if [[ "$total" -lt 7 || "$passed" -ne "$total" ]]; then
+            echo "::error::SmtpTimeoutIT must pass on all 7 Keycloak versions for $GITHUB_SHA before it is released (found $passed passing of $total)."
+            exit 1
+          fi
+
+      - name: Verify tag matches pom version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          POM_VERSION=$(mvn -q help:evaluate -Dexpression=project.version -DforceStdout)
+          if [[ "$TAG_VERSION" != "$POM_VERSION" ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' implies version '$TAG_VERSION' but pom.xml declares '$POM_VERSION'. Bump the pom or retag."
+            exit 1
+          fi
+          echo "Releasing $POM_VERSION"
+
+      - name: Check the JAR also compiles against Keycloak 25.0.6 and passes its unit tests on 26.8.2
+        run: |
+          mvn -B -Dkeycloak.version=25.0.6 clean compile
+          # The newest baked line takes a different sender path, so run the unit tests there too.
+          mvn -B -Dkeycloak.version=26.8.2 clean test
+
+      - name: Build release JAR against Keycloak 26.1.4
+        run: mvn -B -Dkeycloak.version=26.1.4 clean package
+
+      # OCI artifact for Keycloak image builds (COPY --from pattern).
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Verify Buildx can start
+        run: docker buildx inspect --bootstrap
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Choose the image tags
+        id: tags
+        run: |
+          TAGS="ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:${GITHUB_REF_NAME}"
+          # Pre-release tags never move latest.
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            TAGS+=$'\n'"ghcr.io/sky-cloak/keycloak-smtp-timeout-spi:latest"
+          fi
+          {
+            echo "tags<<EOF"
+            echo "$TAGS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push provider image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.tags.outputs.tags }}
+
+      - name: Create release and attach JAR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRERELEASE=""
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            PRERELEASE="--prerelease"
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            $PRERELEASE \
+            target/keycloak-smtp-timeout-spi.jar

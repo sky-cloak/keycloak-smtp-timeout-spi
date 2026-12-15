@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    name: Unit tests (Keycloak ${{ matrix.keycloak }})
+    runs-on: skycloak
+    strategy:
+      fail-fast: false
+      matrix:
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.3.3", "26.4.7", "26.5.0", "26.8.2"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Unit tests
+        run: mvn -B -Dkeycloak.version=${{ matrix.keycloak }} test
+
+  provider-jar:
+    name: Build provider JAR
+    runs-on: skycloak
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Build release JAR against Keycloak 26.1.4
+        run: mvn -B -Dkeycloak.version=26.1.4 package
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: provider-jar
+          path: target/keycloak-smtp-timeout-spi.jar
+          if-no-files-found: error
+          overwrite: true
+
+  integration:
+    name: SmtpTimeoutIT (Keycloak ${{ matrix.keycloak }})
+    needs: provider-jar
+    runs-on: skycloak-ovh
+    strategy:
+      fail-fast: false
+      matrix:
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.3.3", "26.4.7", "26.5.0", "26.8.2"]
+    env:
+      TESTCONTAINERS_SESSION_NAME: smtp-timeout-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.keycloak }}.session
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      # The skycloak-ovh runner image has no Maven; fetch a pinned, checked copy.
+      - name: Set up Maven
+        run: |
+          v=3.9.9
+          sum=a555254d6b53d267965a3404ecb14e53c3827c09c3b94b5678835887ab404556bfaf78dcfe03ba76fa2508649dca8531c74bca4d5846513522404d48e8c4ac8b
+          curl -fsSL -o "$RUNNER_TEMP/maven.tgz" "https://archive.apache.org/dist/maven/maven-3/$v/binaries/apache-maven-$v-bin.tar.gz"
+          echo "$sum  $RUNNER_TEMP/maven.tgz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/maven.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/apache-maven-$v/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: provider-jar
+          path: target
+
+      - name: Run SmtpTimeoutIT
+        id: smtp-timeout-it
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: "true"
+          TESTCONTAINERS_SESSION_FILE: ${{ runner.temp }}/${{ env.TESTCONTAINERS_SESSION_NAME }}
+        run: >
+          mvn -B
+          -Dkeycloak.image.version=${{ matrix.keycloak }}
+          test-compile failsafe:integration-test failsafe:verify
+
+      - name: Report Docker startup after integration failure
+        if: failure() && steps.smtp-timeout-it.outcome == 'failure'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          if docker run --rm --entrypoint /bin/true postgres:16.6-alpine; then
+            echo 'Docker started the probe container after SmtpTimeoutIT failed. See the integration test log for the failure.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Docker could not start the probe container on this runner. See the Docker startup error in this step log.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Remove resources from this matrix job if the test process was interrupted.
+      - name: Clean up Testcontainers resources
+        if: always()
+        shell: bash
+        env:
+          TESTCONTAINERS_SESSION_FILE: ${{ runner.temp }}/${{ env.TESTCONTAINERS_SESSION_NAME }}
+        run: |
+          if [[ ! -s "$TESTCONTAINERS_SESSION_FILE" ]]; then
+            exit 0
+          fi
+
+          session_id=$(<"$TESTCONTAINERS_SESSION_FILE")
+          if [[ ! "$session_id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+            exit 1
+          fi
+          filter="label=org.testcontainers.sessionId=$session_id"
+
+          containers=$(docker ps -aq --filter "$filter")
+          if [[ -n "$containers" ]]; then
+            mapfile -t container_ids <<< "$containers"
+            docker rm -fv "${container_ids[@]}"
+          fi
+          networks=$(docker network ls -q --filter "$filter")
+          if [[ -n "$networks" ]]; then
+            mapfile -t network_ids <<< "$networks"
+            docker network rm "${network_ids[@]}"
+          fi
+          rm -f "$TESTCONTAINERS_SESSION_FILE"
