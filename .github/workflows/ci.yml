@@ -55,7 +55,7 @@ jobs:
   integration:
     name: SmtpTimeoutIT (Keycloak ${{ matrix.keycloak }})
     needs: provider-jar
-    runs-on: skycloak
+    runs-on: skycloak-ovh
     strategy:
       fail-fast: false
       matrix:
