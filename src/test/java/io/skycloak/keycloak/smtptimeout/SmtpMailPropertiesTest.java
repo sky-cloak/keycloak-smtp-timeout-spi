@@ -47,4 +47,12 @@ class SmtpMailPropertiesTest {
         assertNull(props.getProperty("mail.smtp.starttls.enable"));
         assertNull(props.getProperty("mail.smtp.port"));
     }
+
+    @Test
+    void debugAndUtf8SwitchesAreCarriedOver() {
+        Properties props = SmtpMailProperties.build(Map.of("host", "smtp.example.org", "debug", "true", "allowutf8", "true"));
+        assertEquals("true", props.getProperty("mail.debug"));
+        assertEquals("true", props.getProperty("mail.mime.allowutf8"));
+        assertNull(SmtpMailProperties.build(Map.of("host", "smtp.example.org")).getProperty("mail.debug"));
+    }
 }

@@ -32,6 +32,13 @@ final class SmtpMailProperties {
             props.setProperty("mail.smtp.starttls.enable", "true");
         }
 
+        if ("true".equals(config.get("debug"))) {
+            props.setProperty("mail.debug", "true");
+        }
+        if ("true".equals(config.get("allowutf8"))) {
+            props.setProperty("mail.mime.allowutf8", "true");
+        }
+
         props.setProperty("mail.smtp.connectiontimeout", Integer.toString(SmtpTimeouts.connectMillis(config)));
         props.setProperty("mail.smtp.timeout", Integer.toString(SmtpTimeouts.readMillis(config)));
         props.setProperty("mail.smtp.writetimeout", Integer.toString(SmtpTimeouts.writeMillis(config)));

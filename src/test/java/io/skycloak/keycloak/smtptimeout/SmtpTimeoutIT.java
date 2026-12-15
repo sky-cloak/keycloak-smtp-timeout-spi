@@ -180,6 +180,42 @@ class SmtpTimeoutIT {
     }
 
     @Test
+    void implicitTlsAndAuthSettingsReachTheMailServerUnchanged(@TempDir Path certificates) throws Exception {
+        Path certificate = certificates.resolve("tls.crt");
+        Path key = certificates.resolve("tls.key");
+        trustedCertificate = certificate;
+        generateCertificate(certificates, certificate, key);
+        try (GenericContainer<?> mail = mailServer()
+                // The server speaks TLS from the first byte and accepts only this user and password, so a
+                // delivered message shows the provider connected with implicit TLS and sent these.
+                .withEnv("MP_SMTP_AUTH", "mailer:mailer-pass")
+                .withEnv("MP_SMTP_REQUIRE_TLS", "1")
+                .withEnv("MP_SMTP_TLS_CERT", "/certs/tls.crt")
+                .withEnv("MP_SMTP_TLS_KEY", "/certs/tls.key")
+                .withCopyFileToContainer(MountableFile.forHostPath(certificate), "/certs/tls.crt")
+                .withCopyFileToContainer(MountableFile.forHostPath(key), "/certs/tls.key")) {
+            mail.start();
+            startKeycloak(true);
+            createRealm(Map.of(
+                    "host", "mail",
+                    "port", "1025",
+                    "from", FROM,
+                    "auth", "true",
+                    "user", "mailer",
+                    "password", "mailer-pass",
+                    "ssl", "true",
+                    "starttls", "false"));
+
+            long took = failedLogin();
+
+            assertTrue(took < CAPPED_LIMIT_MILLIS, "login took " + took + " ms");
+            JsonNode message = awaitMessage(mail);
+            assertEquals(FROM, message.at("/From/Address").asText());
+            assertEquals(USER_EMAIL, message.at("/To/0/Address").asText());
+        }
+    }
+
+    @Test
     void blackHoledSmtpHostReleasesTheRequestAndTheDatabaseConnectionWithinTheCap() throws Exception {
         blackHole = new BlackHole();
         startKeycloak(true);

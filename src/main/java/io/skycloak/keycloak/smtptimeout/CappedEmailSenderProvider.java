@@ -42,6 +42,10 @@ import java.util.Properties;
  * <p>Keycloak 26.5 and later read timeouts from the realm settings, so their stock sender
  * gets a capped copy of those settings. Earlier releases hard-code their timeouts, so the
  * provider sends the mail and uses Keycloak's authenticators where available.
+ *
+ * <p>The own send path, the truststore setup and the address handling are adapted from
+ * {@code org.keycloak.email.DefaultEmailSenderProvider} (Apache License 2.0) as of Keycloak 26.4,
+ * and read the same realm settings, including {@code debug} and {@code allowutf8}.
  */
 public class CappedEmailSenderProvider implements EmailSenderProvider {
 
@@ -161,6 +165,8 @@ public class CappedEmailSenderProvider implements EmailSenderProvider {
     /**
      * Checks the settings the way the stock sender does on releases that have a check, and accepts
      * them on releases that do not.
+     * The stock check only validates the from address and never connects to the mail server, so it
+     * has no wait to cap.
      */
     public void validate(Map<String, String> config) throws EmailException {
         if (STOCK_VALIDATE == null) {

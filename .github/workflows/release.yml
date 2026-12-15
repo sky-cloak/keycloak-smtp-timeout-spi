@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   packages: write
+  checks: read
 
 jobs:
   release:
@@ -22,6 +23,19 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: maven
+
+      - name: Require SmtpTimeoutIT to have passed for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.name | startswith("SmtpTimeoutIT")) | .conclusion')
+          total=$(grep -c . <<< "$runs" || true)
+          passed=$(grep -cx success <<< "$runs" || true)
+          if [[ "$total" -lt 7 || "$passed" -ne "$total" ]]; then
+            echo "::error::SmtpTimeoutIT must pass on all 7 Keycloak versions for $GITHUB_SHA before it is released (found $passed passing of $total)."
+            exit 1
+          fi
 
       - name: Verify tag matches pom version
         run: |

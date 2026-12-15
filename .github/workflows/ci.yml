@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.5.0", "26.8.2"]
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.3.3", "26.4.7", "26.5.0", "26.8.2"]
     steps:
       - uses: actions/checkout@v6
 
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.5.0", "26.8.2"]
+        keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.3.3", "26.4.7", "26.5.0", "26.8.2"]
     env:
       TESTCONTAINERS_SESSION_NAME: smtp-timeout-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.keycloak }}.session
     steps:
