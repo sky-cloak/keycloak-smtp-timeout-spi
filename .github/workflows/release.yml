@@ -13,7 +13,7 @@ permissions:
 jobs:
   release:
     name: Build and publish release
-    runs-on: skycloak-build
+    runs-on: skycloak-ovh
     steps:
       - uses: actions/checkout@v6
 
