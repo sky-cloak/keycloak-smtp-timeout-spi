@@ -11,6 +11,8 @@ permissions:
 jobs:
   unit:
     name: Unit tests (Keycloak ${{ matrix.keycloak }})
+    # Self-hosted runners: never run code from fork pull requests.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: skycloak
     strategy:
       fail-fast: false
@@ -31,6 +33,8 @@ jobs:
 
   provider-jar:
     name: Build provider JAR
+    # Self-hosted runners: never run code from fork pull requests.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: skycloak
     steps:
       - uses: actions/checkout@v6
@@ -54,6 +58,8 @@ jobs:
 
   integration:
     name: SmtpTimeoutIT (Keycloak ${{ matrix.keycloak }})
+    # Self-hosted runners: never run code from fork pull requests.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: provider-jar
     runs-on: skycloak-ovh
     strategy:
