@@ -351,13 +351,15 @@ class SmtpTimeoutIT {
         try (InputStream in = Files.newInputStream(store)) {
             keyStore.load(in, "changeit".toCharArray());
         }
-        Base64.Encoder pem = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
-        Files.writeString(certificate, "-----BEGIN CERTIFICATE-----\n"
-                + pem.encodeToString(keyStore.getCertificate("mail").getEncoded())
-                + "\n-----END CERTIFICATE-----\n");
-        Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n"
-                + pem.encodeToString(keyStore.getKey("mail", "changeit".toCharArray()).getEncoded())
-                + "\n-----END PRIVATE KEY-----\n");
+        writePem(certificate, "CERTIFICATE", keyStore.getCertificate("mail").getEncoded());
+        writePem(key, "PRIVATE KEY", keyStore.getKey("mail", "changeit".toCharArray()).getEncoded());
+    }
+
+    private static void writePem(Path file, String type, byte[] der) throws IOException {
+        Base64.Encoder base64 = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+        Files.writeString(file, "-----BEGIN " + type + "-----\n"
+                + base64.encodeToString(der)
+                + "\n-----END " + type + "-----\n");
     }
 
     private Map<String, String> blackHoleSmtp(Map<String, String> extra) {

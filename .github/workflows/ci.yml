@@ -17,10 +17,10 @@ jobs:
       matrix:
         keycloak: ["25.0.6", "26.1.4", "26.2.0", "26.3.3", "26.4.7", "26.5.0", "26.8.2"]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
@@ -33,10 +33,10 @@ jobs:
     name: Build provider JAR
     runs-on: skycloak
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
@@ -45,12 +45,42 @@ jobs:
       - name: Build release JAR against Keycloak 26.1.4
         run: mvn -B -Dkeycloak.version=26.1.4 package
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: provider-jar
           path: target/keycloak-smtp-timeout-spi.jar
           if-no-files-found: error
           overwrite: true
+
+  provider-image:
+    name: Build provider image
+    needs: provider-jar
+    runs-on: skycloak-ovh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: provider-jar
+          path: target
+
+      - name: Build the image and copy the JAR from it into Keycloak
+        shell: bash
+        run: |
+          image="smtp-timeout-provider:${{ github.run_id }}-${{ github.run_attempt }}"
+          trap 'docker image rm -f "$image-keycloak" "$image" || true' EXIT
+          docker build -t "$image" .
+
+          user=$(docker image inspect --format '{{.Config.User}}' "$image")
+          if [[ "$user" != "65534:65534" ]]; then
+            echo "::error::The image runs as '$user', not 65534:65534."
+            exit 1
+          fi
+
+          printf 'FROM quay.io/keycloak/keycloak:26.8.2\nCOPY --from=%s /jars/*.jar /opt/keycloak/providers/\n' "$image" |
+            docker build -t "$image-keycloak" -
+          docker run --rm --entrypoint /bin/sh "$image-keycloak" \
+            -c 'test -r /opt/keycloak/providers/keycloak-smtp-timeout-spi.jar'
 
   integration:
     name: SmtpTimeoutIT (Keycloak ${{ matrix.keycloak }})
@@ -63,10 +93,10 @@ jobs:
     env:
       TESTCONTAINERS_SESSION_NAME: smtp-timeout-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.keycloak }}.session
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
@@ -82,7 +112,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/maven.tgz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/apache-maven-$v/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: provider-jar
           path: target
