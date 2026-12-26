@@ -6,3 +6,4 @@
 # for its artifact layer.
 FROM scratch
 COPY target/keycloak-smtp-timeout-spi*.jar /jars/
+USER 65534:65534
